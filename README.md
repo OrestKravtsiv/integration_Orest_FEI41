@@ -15,6 +15,8 @@ the MLflow UI is bound to localhost for operator access.
 | Redis | Internal only, service `redis:6379` |
 | MLflow | Internal tracking server; UI at `http://localhost:${MLFLOW_PORT:-5000}` |
 | Trainer | Manual, one-off service in the `train` profile |
+| Prometheus | Loopback only, `http://localhost:9090` |
+| Grafana | Loopback only, `http://localhost:3000` |
 
 Public Orders API routes:
 
@@ -113,6 +115,18 @@ The MLflow UI is an operator interface, not an authenticated public endpoint.
 Only the MLflow service mounts the `mlartifacts` volume; other services access
 models and artifacts through the tracking server.
 
+Grafana's administrator password is a separate Docker secret. Create it once
+without a trailing newline before starting the stack:
+
+```powershell
+if (-not (Test-Path .\secrets\grafana_password.txt)) {
+  uv run --python 3.13 python -c "from pathlib import Path; import secrets; Path('secrets/grafana_password.txt').write_bytes(secrets.token_urlsafe(32).encode('utf-8'))"
+}
+```
+
+The file is gitignored. Use its contents for the local Grafana login, but do
+not paste the password into this README or include it in screenshots.
+
 ## Register, log in, and use the API
 
 Register a user. Passwords must be 8–72 bytes after UTF-8 encoding; extra fields
@@ -172,6 +186,30 @@ Single-order forecasts are queued in Redis and executed by the separate
 `orders-worker` Celery service. Results update the existing order row, including
 the model version used. Batch forecasts remain concurrent HTTP requests and
 return per-item results.
+
+## Observability
+
+The pricing worker and Orders API expose the domain metrics at `/metrics`;
+Forecast API exposes its own `/metrics` endpoint. Prometheus scrapes all three
+processes every five seconds. The worker uses a single-process Celery pool so
+its metrics endpoint observes the same counters and histogram as its pricing
+tasks. `orders_total{status="priced"}` and
+`orders_total{status="failed"}` count terminal state transitions, and
+`pricing_seconds` measures each pricing operation with an explicit 5-second
+bucket.
+
+The provisioned Grafana dashboard has panels for terminal orders per second,
+p95 pricing latency, and the share of pricing operations within five seconds.
+It refreshes every five seconds. The `PricingFailures` alert is evaluated every
+five seconds from the increase in failed orders over five minutes. Since this
+rule uses a five-minute range, a firing alert can remain active until the
+failure leaves that range, even after Forecast API recovers.
+
+Prometheus and Grafana bind to `127.0.0.1`; the Forecast API, worker metrics,
+and Prometheus scrape endpoints are not published to host ports. Open
+`http://localhost:3000` and sign in as `admin` with the local password secret.
+The observability configuration and provisioned dashboard live in
+`monitoring/`.
 
 ## Database migration
 

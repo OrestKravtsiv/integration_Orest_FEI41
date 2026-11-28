@@ -14,6 +14,7 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-install-project
 
 COPY forecast-service/app ./app
+COPY observability ./observability
 
 RUN uv sync --frozen
 

@@ -1,7 +1,15 @@
-from sqlalchemy import select
+from enum import StrEnum
+
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from . import models, schemas
+
+
+class PredictionCompletion(StrEnum):
+    UPDATED = "updated"
+    MISSING = "missing"
+    ALREADY_TERMINAL = "already_terminal"
 
 
 def create_order(
@@ -72,17 +80,28 @@ def complete_order_prediction(
     order_id: int,
     predicted_price: float | None,
     model_version: str | None = None,
-) -> bool:
+) -> PredictionCompletion:
     """Persist a forecast result without creating or recreating an order."""
-    order = get_order(db, order_id)
-    if order is None:
-        return False
-
-    order.predicted_price = predicted_price
-    order.status = "priced" if predicted_price is not None else "failed"
-    order.model_version = model_version if predicted_price is not None else None
+    result = db.execute(
+        update(models.Order)
+        .where(
+            models.Order.id == order_id,
+            models.Order.status == "pending",
+        )
+        .values(
+            predicted_price=predicted_price,
+            status="priced" if predicted_price is not None else "failed",
+            model_version=(
+                model_version if predicted_price is not None else None
+            ),
+        )
+    )
     db.commit()
-    return True
+    if result.rowcount:
+        return PredictionCompletion.UPDATED
+    if get_order(db, order_id) is None:
+        return PredictionCompletion.MISSING
+    return PredictionCompletion.ALREADY_TERMINAL
 
 
 def delete_order(db: Session, order: models.Order) -> None:

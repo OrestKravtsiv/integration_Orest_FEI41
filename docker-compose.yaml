@@ -116,6 +116,7 @@ services:
         "app.celery_app:celery_app",
         "worker",
         "--loglevel=INFO",
+        "--pool=solo",
       ]
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
@@ -123,8 +124,11 @@ services:
       FORECAST_URL: http://forecast-api:8001
       FORECAST_TIMEOUT: ${FORECAST_TIMEOUT}
       CELERY_BROKER_URL: redis://redis:6379/0
+      WORKER_METRICS_PORT: 8002
     secrets:
       - db_password
+    expose:
+      - "8002"
     depends_on:
       postgres:
         condition: service_healthy
@@ -158,13 +162,79 @@ services:
       redis:
         condition: service_healthy
 
+  prometheus:
+    image: prom/prometheus:v3.3.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheusdata:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://localhost:9090/-/healthy",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      orders-api:
+        condition: service_started
+      orders-worker:
+        condition: service_started
+      forecast-api:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_password
+    secrets:
+      - grafana_password
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "--no-verbose",
+          "--tries=1",
+          "--spider",
+          "http://localhost:3000/api/health",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    depends_on:
+      prometheus:
+        condition: service_healthy
+
 volumes:
   pgdata:
   redisdata:
   mlartifacts:
+  prometheusdata:
+  grafanadata:
 
 secrets:
   db_password:
     file: ./secrets/db_password
   jwt_secret_key:
     file: ./secrets/jwt_secret_key
+  grafana_password:
+    file: ./secrets/grafana_password.txt

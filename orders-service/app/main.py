@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -15,6 +16,7 @@ from fastapi import (
     status,
 )
 from kombu.exceptions import OperationalError
+from prometheus_client import REGISTRY, make_asgi_app
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -26,6 +28,8 @@ from .forecast_client import (
     forecast_error_code,
 )
 from .tasks import predict_order
+from observability.events import log_event
+from observability.metrics import orders_total, pricing_seconds
 
 load_dotenv()
 
@@ -58,6 +62,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(auth.router)
+app.mount("/metrics", make_asgi_app(registry=REGISTRY))
 
 
 async def _request_batch_prediction(
@@ -65,7 +70,15 @@ async def _request_batch_prediction(
     order_id: int,
     index: int,
     payload: dict[str, object],
-) -> tuple[float | None, str | None, str | None]:
+) -> tuple[float | None, str | None, str | None, float]:
+    started_at = time.perf_counter()
+    log_event(
+        logger,
+        logging.INFO,
+        "pricing_started",
+        order_id=order_id,
+        index=index,
+    )
     try:
         response = await client.post(
             f"{FORECAST_URL}/predict",
@@ -76,25 +89,27 @@ async def _request_batch_prediction(
         body = response.json()
         price = float(body["predicted_price"])
         model_version = str(body["model_version"])
-        return price, model_version, None
+        return (
+            price,
+            model_version,
+            None,
+            time.perf_counter() - started_at,
+        )
     except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
         error = forecast_error_code(exc)
-        logger.warning(
-            "batch forecast index=%s order_id=%s result=failed error=%s",
-            index,
-            order_id,
-            error,
-        )
-        return None, None, error
+        return None, None, error, time.perf_counter() - started_at
 
 
 def _enqueue_prediction(order_id: int) -> None:
     try:
         predict_order.delay(order_id)
     except OperationalError as exc:
-        logger.exception(
-            "order forecast order_id=%s result=enqueue_failed",
-            order_id,
+        log_event(
+            logger,
+            logging.ERROR,
+            "pricing_enqueue_failed",
+            order_id=order_id,
+            error="queue_unavailable",
         )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -103,8 +118,6 @@ def _enqueue_prediction(order_id: int) -> None:
                 "the order remains pending."
             ),
         ) from exc
-
-
 
 @app.get("/health")
 def health() -> dict[str, str]:
@@ -173,11 +186,12 @@ async def create_orders_batch(
     )
 
     results: list[schemas.BatchOrderResult] = []
-    for index, (order, (price, model_version, error)) in enumerate(
+    for index, (order, forecast) in enumerate(
         zip(orders, forecasts, strict=True)
     ):
+        price, model_version, error, duration_seconds = forecast
         try:
-            updated = crud.complete_order_prediction(
+            completion = crud.complete_order_prediction(
                 db,
                 order.id,
                 price,
@@ -185,14 +199,17 @@ async def create_orders_batch(
             )
         except SQLAlchemyError:
             db.rollback()
-            logger.exception(
-                "batch order index=%s order_id=%s result=database_error",
-                index,
-                order.id,
+            log_event(
+                logger,
+                logging.ERROR,
+                "pricing_failed",
+                index=index,
+                order_id=order.id,
+                error="database_error",
             )
             raise
 
-        if not updated:
+        if completion is crud.PredictionCompletion.MISSING:
             results.append(
                 schemas.BatchOrderResult(
                     index=index,
@@ -202,7 +219,34 @@ async def create_orders_batch(
                     error="OrderNotFound",
                 )
             )
+        elif completion is crud.PredictionCompletion.ALREADY_TERMINAL:
+            existing = crud.get_order(db, order.id)
+            results.append(
+                schemas.BatchOrderResult(
+                    index=index,
+                    order_id=order.id,
+                    status=existing.status if existing else "failed",
+                    predicted_price=(
+                        existing.predicted_price if existing else None
+                    ),
+                    model_version=(
+                        existing.model_version if existing else None
+                    ),
+                    error=error,
+                )
+            )
         elif error is not None:
+            orders_total.labels(status="failed").inc()
+            pricing_seconds.observe(duration_seconds)
+            log_event(
+                logger,
+                logging.ERROR,
+                "pricing_failed",
+                order_id=order.id,
+                index=index,
+                error=error,
+                duration_ms=round(duration_seconds * 1000, 2),
+            )
             results.append(
                 schemas.BatchOrderResult(
                     index=index,
@@ -213,6 +257,17 @@ async def create_orders_batch(
                 )
             )
         else:
+            orders_total.labels(status="priced").inc()
+            pricing_seconds.observe(duration_seconds)
+            log_event(
+                logger,
+                logging.INFO,
+                "pricing_succeeded",
+                order_id=order.id,
+                index=index,
+                duration_ms=round(duration_seconds * 1000, 2),
+                model_version=model_version,
+            )
             results.append(
                 schemas.BatchOrderResult(
                     index=index,

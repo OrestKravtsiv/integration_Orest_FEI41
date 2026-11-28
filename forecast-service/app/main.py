@@ -12,8 +12,10 @@ import pandas as pd
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from mlflow import MlflowClient
+from prometheus_client import REGISTRY, make_asgi_app
 
 from .schemas import PredictRequest, PredictResponse
+from observability.events import log_event
 
 load_dotenv()
 
@@ -89,6 +91,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.mount("/metrics", make_asgi_app(registry=REGISTRY))
 
 
 @app.get("/health")
@@ -134,11 +137,13 @@ def predict(
         2,
     )
     model_version = request.app.state.model_version
-    logger.info(
-        "predict: %.2f USD model_version=%s (%.2f ms)",
-        predicted_price,
-        model_version,
-        latency_ms,
+    log_event(
+        logger,
+        logging.INFO,
+        "predict",
+        predicted_price=predicted_price,
+        latency_ms=latency_ms,
+        model_version=model_version,
     )
     return PredictResponse(
         predicted_price=predicted_price,

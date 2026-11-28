@@ -1,6 +1,10 @@
 import logging
+import os
+import time
 
 import httpx
+from celery.signals import worker_ready
+from prometheus_client import start_http_server
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import crud
@@ -10,8 +14,11 @@ from .forecast_client import (
     forecast_error_code,
     request_prediction,
 )
+from observability.events import log_event
+from observability.metrics import orders_total, pricing_seconds
 
 logger = logging.getLogger("orders-worker")
+WORKER_METRICS_PORT = int(os.getenv("WORKER_METRICS_PORT", "8002"))
 
 PROPERTY_FIELDS = {
     "gr_liv_area",
@@ -23,19 +30,34 @@ PROPERTY_FIELDS = {
 }
 
 
+@worker_ready.connect(weak=False)
+def start_worker_metrics_server(**_: object) -> None:
+    start_http_server(WORKER_METRICS_PORT, addr="0.0.0.0")
+
+
 @celery_app.task(name="app.tasks.predict_order")
 def predict_order(order_id: int) -> None:
-    """Calculate a forecast in the worker and persist it on the existing order."""
+    """Calculate a forecast and persist its result on the existing order."""
     with SessionLocal() as db:
         try:
             order = crud.get_order(db, order_id)
             if order is None:
-                logger.info(
-                    "order forecast order_id=%s result=skipped_missing",
-                    order_id,
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "pricing_skipped",
+                    order_id=order_id,
+                    reason="order_not_found",
                 )
                 return
 
+            started_at = time.perf_counter()
+            log_event(
+                logger,
+                logging.INFO,
+                "pricing_started",
+                order_id=order_id,
+            )
             payload = {
                 field: getattr(order, field)
                 for field in PROPERTY_FIELDS
@@ -48,37 +70,81 @@ def predict_order(order_id: int) -> None:
                 TypeError,
                 ValueError,
             ) as exc:
-                updated = crud.complete_order_prediction(
+                completion = crud.complete_order_prediction(
                     db,
                     order_id,
                     None,
                 )
-                result = "failed" if updated else "skipped_missing"
-                logger.warning(
-                    "order forecast order_id=%s result=%s error=%s",
-                    order_id,
-                    result,
-                    forecast_error_code(exc),
-                )
+                if completion is crud.PredictionCompletion.UPDATED:
+                    duration_seconds = time.perf_counter() - started_at
+                    orders_total.labels(status="failed").inc()
+                    pricing_seconds.observe(duration_seconds)
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "pricing_failed",
+                        order_id=order_id,
+                        error=forecast_error_code(exc),
+                    )
+                elif completion is crud.PredictionCompletion.MISSING:
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        "pricing_failed",
+                        order_id=order_id,
+                        error="order_not_found",
+                    )
+                else:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "pricing_skipped",
+                        order_id=order_id,
+                        reason="already_terminal",
+                    )
                 return
 
-            updated = crud.complete_order_prediction(
+            completion = crud.complete_order_prediction(
                 db,
                 order_id,
                 price,
                 model_version,
             )
-            result = "priced" if updated else "skipped_missing"
-            logger.info(
-                "order forecast order_id=%s result=%s model_version=%s",
-                order_id,
-                result,
-                model_version,
-            )
+            if completion is crud.PredictionCompletion.UPDATED:
+                duration_seconds = time.perf_counter() - started_at
+                orders_total.labels(status="priced").inc()
+                pricing_seconds.observe(duration_seconds)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "pricing_succeeded",
+                    order_id=order_id,
+                    duration_ms=round(duration_seconds * 1000, 2),
+                    model_version=model_version,
+                )
+            elif completion is crud.PredictionCompletion.MISSING:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "pricing_failed",
+                    order_id=order_id,
+                    error="order_not_found",
+                )
+            else:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "pricing_skipped",
+                    order_id=order_id,
+                    reason="already_terminal",
+                )
         except SQLAlchemyError:
             db.rollback()
-            logger.exception(
-                "order forecast order_id=%s result=database_error",
-                order_id,
+            log_event(
+                logger,
+                logging.ERROR,
+                "pricing_failed",
+                order_id=order_id,
+                error="database_error",
             )
             raise
